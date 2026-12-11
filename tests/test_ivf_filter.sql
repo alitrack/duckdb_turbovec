@@ -6,7 +6,7 @@ SELECT i::BIGINT AS id, (i % 1000)::INTEGER AS cat,
        list_transform(range(64), j -> round(10*random(), 3))::FLOAT[64] AS emb
 FROM range(20000) t(i);
 
-SET VARIABLE vv = (SELECT '[' || string_agg('[' || array_to_string(list_transform(emb, x -> x::VARCHAR), ',') || ']', '') FROM items);
+SET VARIABLE vv = (SELECT '[' || string_agg('[' || array_to_string(list_transform(emb, x -> x::VARCHAR), ',') || ']', '' ORDER BY id) FROM items);
 SELECT * FROM turboquant_build_ivf(getvariable('vv'), 64, 4, 0, '/tmp/tvfilter_test/', true);
 
 SET VARIABLE qs = (SELECT array_to_string(list_transform(list_transform(range(64), j -> 0.5), x -> x::VARCHAR), ','));

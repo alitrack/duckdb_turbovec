@@ -24,7 +24,10 @@ don't compare across engines.
 ```sql
 -- From a table (SET VARIABLE bridges table data into table-function args)
 CREATE TABLE documents(id INTEGER, emb FLOAT[1536]);
-SET VARIABLE vec_str = (SELECT string_agg(emb::VARCHAR, ',') FROM documents);
+-- ORDER BY is mandatory: without it the aggregate's row order is not
+-- guaranteed, position i no longer maps to id i, and search returns
+-- wrong neighbours without any error.
+SET VARIABLE vec_str = (SELECT string_agg(emb::VARCHAR, ',' ORDER BY id) FROM documents);
 SELECT * FROM turboquant_build(getvariable('vec_str'), 1536, 4, '/tmp/myidx.tv');
 
 -- From a literal LIST (dim auto-detected from flat length)

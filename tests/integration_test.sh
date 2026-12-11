@@ -96,7 +96,7 @@ CREATE OR REPLACE TABLE test_vecs AS SELECT * FROM (VALUES
   ([0.2,0.1,0.4,0.3,0.6,0.5,0.8,0.7]::FLOAT[8]),
   ([0.3,0.2,0.5,0.4,0.7,0.6,0.9,0.8]::FLOAT[8])
 ) t(emb);
-SET VARIABLE vec_str = (SELECT string_agg(emb::VARCHAR, ',') FROM test_vecs);
+SET VARIABLE vec_str = (SELECT string_agg(emb::VARCHAR, ',' ORDER BY emb::VARCHAR) FROM test_vecs);
 SELECT * FROM turboquant_build(getvariable('vec_str'), 8, 4, '$TMPDIR/from_table.tv');
 "
 OUT=$($DUCKDB -noheader -c "$SQL" 2>&1)

@@ -793,8 +793,7 @@ fn kmeans_pp_init(vectors: &[f32], dim: usize, k: usize, rng: &mut impl FnMut() 
         .map(|i| {
             let v = &vectors[sample[i] * dim..(sample[i] + 1) * dim];
             let c = &centroids[0..dim];
-            let d = l2_dist(v, c);
-            d * d
+            l2_sq(v, c)
         })
         .collect();
 
@@ -814,8 +813,7 @@ fn kmeans_pp_init(vectors: &[f32], dim: usize, k: usize, rng: &mut impl FnMut() 
         let c = &centroids[ci * dim..(ci + 1) * dim];
         for i in 0..sn {
             let v = &vectors[sample[i] * dim..(sample[i] + 1) * dim];
-            let nd = l2_dist(v, c);
-            let nd2 = nd * nd;
+            let nd2 = l2_sq(v, c);
             if nd2 < dist[i] {
                 dist[i] = nd2;
             }
@@ -830,7 +828,6 @@ fn kmeans(
 ) -> (Vec<f32>, Vec<usize>) {
     let n = vectors.len() / dim;
     let mut centroids = vec![0.0f32; k * dim];
-    let mut assignments = vec![0usize; n];
 
     // Seed with k-means++ (deterministic PRNG so builds are reproducible)
     let mut seed: u64 = 0x9E3779B97F4A7C15;
@@ -842,38 +839,42 @@ fn kmeans(
     };
     centroids = kmeans_pp_init(vectors, dim, k, &mut rng);
 
+    // Lloyd iterations run on a deterministic stride SAMPLE when n is large:
+    // 20 iters × n × k × dim on 1M×1000×128 ≈ 2.6e12 MACs is the entire
+    // build cost at scale; a 100k sample converges to the same centroids
+    // (k-means++ seeding already samples 10k). A final pass then assigns
+    // ALL n vectors with the converged centroids.
+    const TRAIN_CAP: usize = 100_000;
+    let train: Vec<usize> = if n > TRAIN_CAP {
+        let stride = n / TRAIN_CAP;
+        (0..TRAIN_CAP).map(|i| i * stride).collect()
+    } else {
+        (0..n).collect()
+    };
+    let tn = train.len();
+    let mut train_assign = vec![0usize; tn];
+
     for _iter in 0..max_iters {
-        // Assign each vector to nearest centroid (parallel across vectors;
-        // this O(n·k·dim) loop dominates build time at scale)
-        let new_assignments: Vec<usize> = (0..n)
+        // Assign each TRAIN vector to nearest centroid (parallel across
+        // vectors; this O(tn·k·dim) loop dominates training time)
+        let new_assignments: Vec<usize> = (0..tn)
             .into_par_iter()
-            .map(|vi| {
-                let v = &vectors[vi * dim..(vi + 1) * dim];
-                let mut best_c = 0usize;
-                let mut best_d = l2_dist(v, &centroids[0..dim]);
-                for ci in 1..k {
-                    let d = l2_dist(v, &centroids[ci * dim..(ci + 1) * dim]);
-                    if d < best_d {
-                        best_d = d;
-                        best_c = ci;
-                    }
-                }
-                best_c
-            })
+            .map(|ti| nearest_centroid(vectors, dim, k, train[ti], &centroids))
             .collect();
         let changed_any = new_assignments
             .iter()
-            .zip(assignments.iter())
+            .zip(train_assign.iter())
             .filter(|(a, b)| a != b)
             .count();
-        assignments.copy_from_slice(&new_assignments);
+        train_assign.copy_from_slice(&new_assignments);
         if changed_any == 0 { break; }
 
-        // Recompute centroids
+        // Recompute centroids from train assignments
         let mut counts = vec![0usize; k];
         centroids.fill(0.0);
-        for vi in 0..n {
-            let c = assignments[vi];
+        for ti in 0..tn {
+            let c = train_assign[ti];
+            let vi = train[ti];
             counts[c] += 1;
             for d in 0..dim {
                 centroids[c * dim + d] += vectors[vi * dim + d];
@@ -888,11 +889,39 @@ fn kmeans(
         }
     }
 
+    // Final pass: assign ALL vectors with the converged centroids
+    let assignments: Vec<usize> = (0..n)
+        .into_par_iter()
+        .map(|vi| nearest_centroid(vectors, dim, k, vi, &centroids))
+        .collect();
+
     (centroids, assignments)
 }
 
+/// Nearest centroid (squared L2) for row `vi`; ordering-only, no sqrt.
+fn nearest_centroid(vectors: &[f32], dim: usize, k: usize, vi: usize, centroids: &[f32]) -> usize {
+    let v = &vectors[vi * dim..(vi + 1) * dim];
+    let mut best_c = 0usize;
+    let mut best_d = l2_sq(v, &centroids[0..dim]);
+    for ci in 1..k {
+        let d = l2_sq(v, &centroids[ci * dim..(ci + 1) * dim]);
+        if d < best_d {
+            best_d = d;
+            best_c = ci;
+        }
+    }
+    best_c
+}
+
+/// Squared L2 — ordering-equivalent to L2 (non-negative, monotone);
+/// hot loops must compare on this to skip one sqrt per pair.
+fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>()
+}
+
+#[allow(dead_code)]
 fn l2_dist(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+    l2_sq(a, b).sqrt()
 }
 
 /// Load per-cluster idmap: Vec<local_pos → global_idx>
@@ -1135,7 +1164,7 @@ impl VTab for IvfSearchVTab {
             let mut centroid_dists: Vec<(usize, f32)> = (0..meta.num_lists)
                 .map(|ci| {
                     let c = &meta.centroids[ci * dim..(ci + 1) * dim];
-                    (ci, l2_dist(&query, c))
+                    (ci, l2_sq(&query, c))
                 })
                 .collect();
             centroid_dists.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1207,7 +1236,7 @@ impl VTab for IvfSearchVTab {
             let mut centroid_dists: Vec<(usize, f32)> = (0..meta.num_lists)
                 .map(|ci| {
                     let c = &meta.centroids[ci * dim..(ci + 1) * dim];
-                    (ci, l2_dist(&query, c))
+                    (ci, l2_sq(&query, c))
                 })
                 .collect();
             centroid_dists.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1404,7 +1433,7 @@ impl VTab for IvfFilterSearchVTab {
         let mut centroid_dists: Vec<(usize, f32)> = (0..meta.num_lists)
             .map(|ci| {
                 let c = &meta.centroids[ci * dim..(ci + 1) * dim];
-                (ci, l2_dist(&query, c))
+                (ci, l2_sq(&query, c))
             })
             .collect();
         centroid_dists.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -2072,38 +2101,40 @@ fn rerank_exact(
     dim: usize,
     k: usize,
 ) -> std::result::Result<(Vec<f32>, Vec<u64>), Box<dyn Error>> {
-    // mmap-less simple read: raw file is dim-sized rows in SLOT order, but
-    // cand ids are EXTERNAL ids (original row numbers). We need slot_of(id):
-    // linear scan of slot_to_id is O(n) per query — fine at these scales,
-    // and only cand_ids.len() rows of the file are actually read.
-    // NOTE: caller passes ids already capped at k*factor.
-    let bytes = std::fs::read(raw_path)?;
-    if bytes.len() % (dim * 4) != 0 {
+    // Seek-read: vectors.f32 is dim-sized f32 rows in EXTERNAL id order
+    // (build writes it that way), so candidate id's vector sits at byte
+    // offset id*dim*4. Reading only the k*factor candidate rows turns
+    // rerank from O(whole file) per query (512 MB at 1M×128 — measured
+    // 145 ms/query) into O(k*factor rows) of I/O (~tens of KB).
+    use std::io::{Read, Seek, SeekFrom};
+    let row = dim * 4;
+    let mut f = std::fs::File::open(raw_path)?;
+    let flen = f.metadata()?.len() as usize;
+    if flen % row != 0 {
         return Err("vectors.f32 size mismatch".into());
     }
-    let n = bytes.len() / (dim * 4);
-    // build id → slot map from the cand ids by reading slot table lazily:
-    // slot order is unknown here, so instead rescore by EXTERNAL id via the
-    // meta2 slot_to_id table is required — but we avoid the dependency by
-    // having build write vectors.f32 in EXTERNAL id order instead.
-    let _ = n;
-    // Rescore each candidate against its raw vector
+    // Rescore each candidate against its raw vector (squared L2 for
+    // ordering; sqrt at the end keeps reported scores in true L2 units,
+    // same semantics as v0.4.1)
+    let mut buf = vec![0u8; row];
     let mut scored: Vec<(u64, f32)> = Vec::with_capacity(cand_ids.len());
     for &id in cand_ids {
-        let off = (id as usize) * dim * 4;
-        if off + dim * 4 > bytes.len() {
+        let off = (id as usize) * row;
+        if off + row > flen {
             continue;
         }
-        let v: Vec<f32> = bytes[off..off + dim * 4]
+        f.seek(SeekFrom::Start(off as u64))?;
+        f.read_exact(&mut buf)?;
+        let v: Vec<f32> = buf
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        scored.push((id, l2_dist(query, &v)));
+        scored.push((id, l2_sq(query, &v)));
     }
     scored.sort_by(|a, b| a.1.total_cmp(&b.1));
     scored.truncate(k);
     Ok((
-        scored.iter().map(|(_, s)| -*s).collect(),
+        scored.iter().map(|(_, s)| -s.sqrt()).collect(),
         scored.iter().map(|(id, _)| *id).collect(),
     ))
 }

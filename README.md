@@ -14,7 +14,13 @@ LOAD 'turbovec.duckdb_extension';
 -- Method 1: Build from table via SET VARIABLE
 CREATE TABLE documents(id INTEGER, emb FLOAT[1536]);
 INSERT INTO documents VALUES (1, [0.1, 0.2, ...]), (2, [0.2, 0.1, ...]);
-SET VARIABLE vec_str = (SELECT string_agg(emb::VARCHAR, ',') FROM documents);
+-- ⚠ ALWAYS pass an explicit ORDER BY inside string_agg. DuckDB does not
+-- guarantee the concatenation order of an unordered aggregate: with
+-- multiple threads the rows can be appended out of order, the index then
+-- maps position i to the wrong table row, and every later search returns
+-- wrong neighbours — silently, with no error. (ORDER BY id here, so
+-- position i == id i.)
+SET VARIABLE vec_str = (SELECT string_agg(emb::VARCHAR, ',' ORDER BY id) FROM documents);
 SELECT * FROM turboquant_build(getvariable('vec_str'), 1536, 4, '/tmp/myidx.tv');
 
 -- Method 2: Build from literal LIST (dim auto-detected)
@@ -159,6 +165,7 @@ Requires DuckDB CLI and `turbovec.duckdb_extension` built in the project root.
 
 ## Known Limitations
 
+- **Build order is the id contract.** `turboquant_build*` returns row positions, not table ids: result `idx = i` means "the i-th vector in the input string". When the input comes from a table, the concatenation **must** carry an explicit order — `string_agg(emb::VARCHAR, ',' ORDER BY id)` — because DuckDB does not guarantee row order of an unordered aggregate under parallelism. Unordered builds do not fail; they silently map positions to the wrong rows and every search returns wrong neighbours. If the build order is not the table order, keep an explicit position→id mapping table.
 - DuckDB table functions reject subquery parameters. Use `SET VARIABLE name = (...)` + `getvariable('name')` to pass computed values.
 - Scores are quantized approximations, not exact cosine. Self-vectors may not score highest for very small indices.
 - `turboquant_search_within` `eps` is a **score gap in the index's own quantized units** (not a cosine/distance distance). Calibrate it per index from the score spread (e.g. via `turboquant_score`); it is not comparable across engines or metrics.
