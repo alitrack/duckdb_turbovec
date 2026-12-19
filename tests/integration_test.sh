@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Integration tests for duckdb_turbovec extension
 # Usage: ./tests/integration_test.sh [path_to_duckdb_cli]
-set -uo pipefail
+set -euo pipefail
+unset AI_AGENT
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-DUCKDB="${1:-duckdb} -unsigned"
+DUCKDB="${1:-duckdb} -unsigned -csv"
 TMPDIR="$(mktemp -d)"
 trap "rm -rf $TMPDIR" EXIT
 
@@ -166,7 +167,7 @@ IVF_DIR="$TMPDIR/ivf_test"
 VECS='[[0.10,0.20,0.30,0.40,0.50,0.60,0.70,0.80],[0.11,0.21,0.31,0.41,0.51,0.61,0.71,0.81],[0.12,0.22,0.32,0.42,0.52,0.62,0.72,0.82],[0.13,0.23,0.33,0.43,0.53,0.63,0.73,0.83],[0.50,0.50,0.50,0.50,0.50,0.50,0.50,0.50],[0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51],[0.52,0.52,0.52,0.52,0.52,0.52,0.52,0.52],[0.53,0.53,0.53,0.53,0.53,0.53,0.53,0.53],[0.90,0.90,0.90,0.90,0.90,0.90,0.90,0.90],[0.91,0.91,0.91,0.91,0.91,0.91,0.91,0.91],[0.92,0.92,0.92,0.92,0.92,0.92,0.92,0.92],[0.93,0.93,0.93,0.93,0.93,0.93,0.93,0.93]]'
 SQL="
 LOAD '$PROJECT_DIR/turbovec.duckdb_extension';
-SELECT * FROM turboquant_build_ivf('${VECS}', 8, 4, 3, '$IVF_DIR');
+SELECT * FROM turboquant_build_ivf('${VECS}', 8, 4, 3, '$IVF_DIR', false);
 "
 OUT=$($DUCKDB -noheader -c "$SQL" 2>&1)
 echo "$OUT" | grep -q "12" && pass "IVF build 12 vectors" || fail "IVF build" "$OUT"
@@ -213,7 +214,7 @@ echo "$OUT" | grep -q "2" && pass "turboquant_remove remaining=2" || fail "turbo
 IDX_CONCAT="$TMPDIR/concat_test.tv"
 SQL="
 LOAD '$PROJECT_DIR/turbovec.duckdb_extension';
-SELECT * FROM turboquant_build_concat('$IDX_CONCAT', 4, 4, '0.1,0.2,0.3,0.4,0.2,0.1,0.4,0.3');
+SELECT * FROM turboquant_build_concat('$IDX_CONCAT', 8, 4, '0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.2,0.1,0.4,0.3,0.6,0.5,0.8,0.7');
 "
 OUT=$($DUCKDB -noheader -c "$SQL" 2>&1)
 echo "$OUT" | grep -q "2" && pass "turboquant_build_concat rows=2" || fail "build_concat" "$OUT"
@@ -222,7 +223,7 @@ echo "$OUT" | grep -q "$IDX_CONCAT" && pass "build_concat output_path" || fail "
 # ── Test: search concat-built index ──
 SQL="
 LOAD '$PROJECT_DIR/turbovec.duckdb_extension';
-SELECT COUNT(*) FROM turboquant_search('$IDX_CONCAT', '[0.1,0.2,0.3,0.4]', 2);
+SELECT COUNT(*) FROM turboquant_search('$IDX_CONCAT', '[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]', 2);
 "
 OUT=$($DUCKDB -noheader -c "$SQL" 2>&1)
 echo "$OUT" | grep -q "2" && pass "search concat index" || fail "search concat" "$OUT"

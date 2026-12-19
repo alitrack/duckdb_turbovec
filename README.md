@@ -1,5 +1,7 @@
 # duckdb_turbovec
 
+Native index writes run when DuckDB executes the table scan. Plain `EXPLAIN` and `PREPARE` leave files unchanged. `EXECUTE` and `EXPLAIN ANALYZE` can write files. External files are outside DuckDB transactions, so `ROLLBACK` cannot undo a write. Serialize writers and avoid reading during a rebuild. For crash recovery, build in a fresh directory and switch readers after success. Rebind searches after updates. Newly bound searches check the cached file identity and timestamps.
+
 DuckDB extension for compressed vector search using Google's [TurboQuant](https://arxiv.org/abs/2504.19874) (ICLR 2026) via the [turbovec](https://github.com/RyanCodrai/turbovec) crate.
 
 **31 GB → 4 GB. Faster than FAISS on ARM. Zero training. Pure DuckDB — no Python required.**

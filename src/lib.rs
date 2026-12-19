@@ -25,6 +25,26 @@ use turbovec::TurboQuantIndex;
 // Eviction: simple capacity cap (ENTRY_CAP) on a FIFO basis. moka/LRU would
 // add a dependency for little gain at these sizes; the common deployment has
 // a handful of hot indexes.
+#[derive(PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn file_stamp(path: &str) -> std::io::Result<FileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path)?;
+    Ok(FileStamp {
+        len: m.len(),
+        modified: m.modified()?,
+        #[cfg(unix)]
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+    })
+}
+
 mod idx_cache {
     use super::*;
     use std::collections::{HashMap, VecDeque};
@@ -33,11 +53,22 @@ mod idx_cache {
     const ENTRY_CAP: usize = 8;
 
     struct CacheState {
-        map: HashMap<String, Arc<TurboQuantIndex>>,
+        map: HashMap<String, (FileStamp, Arc<TurboQuantIndex>)>,
         order: VecDeque<String>,
     }
 
     static CACHE: Mutex<Option<CacheState>> = Mutex::new(None);
+
+    pub fn invalidate(path: &str) {
+        if let Ok(key) = std::fs::canonicalize(path) {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                let key = key.to_string_lossy();
+                state.map.remove(key.as_ref());
+                state.order.retain(|k| k != key.as_ref());
+            }
+        }
+    }
 
     pub fn get_or_load(path: &str) -> std::result::Result<Arc<TurboQuantIndex>, String> {
         let canonical = std::fs::canonicalize(path)
@@ -50,13 +81,17 @@ mod idx_cache {
             order: VecDeque::new(),
         });
 
-        if let Some(hit) = state.map.get(&canonical) {
-            return Ok(Arc::clone(hit));
+        let stamp = file_stamp(&canonical).map_err(|e| format!("stat {path}: {e}"))?;
+        if let Some((cached, hit)) = state.map.get(&canonical) {
+            if *cached == stamp {
+                return Ok(Arc::clone(hit));
+            }
+            state.order.retain(|key| key != &canonical);
         }
         let idx = TurboQuantIndex::load(&canonical)
             .map_err(|e| format!("index cache load {path}: {e}"))?;
         let idx = Arc::new(idx);
-        state.map.insert(canonical.clone(), Arc::clone(&idx));
+        state.map.insert(canonical.clone(), (stamp, Arc::clone(&idx)));
         state.order.push_back(canonical);
         while state.order.len() > ENTRY_CAP {
             if let Some(evict) = state.order.pop_front() {
@@ -76,11 +111,22 @@ mod idmap_cache {
     const ENTRY_CAP: usize = 8;
 
     struct CacheState {
-        map: HashMap<String, Arc<turbovec::IdMapIndex>>,
+        map: HashMap<String, (FileStamp, Arc<turbovec::IdMapIndex>)>,
         order: VecDeque<String>,
     }
 
     static CACHE: Mutex<Option<CacheState>> = Mutex::new(None);
+
+    pub fn invalidate(path: &str) {
+        if let Ok(key) = std::fs::canonicalize(path) {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_mut() {
+                let key = key.to_string_lossy();
+                state.map.remove(key.as_ref());
+                state.order.retain(|k| k != key.as_ref());
+            }
+        }
+    }
 
     pub fn get_or_load(path: &str) -> std::result::Result<Arc<turbovec::IdMapIndex>, String> {
         let canonical = std::fs::canonicalize(path)
@@ -93,13 +139,17 @@ mod idmap_cache {
             order: VecDeque::new(),
         });
 
-        if let Some(hit) = state.map.get(&canonical) {
-            return Ok(Arc::clone(hit));
+        let stamp = file_stamp(&canonical).map_err(|e| format!("stat {path}: {e}"))?;
+        if let Some((cached, hit)) = state.map.get(&canonical) {
+            if *cached == stamp {
+                return Ok(Arc::clone(hit));
+            }
+            state.order.retain(|key| key != &canonical);
         }
         let idx = turbovec::IdMapIndex::load(&canonical)
             .map_err(|e| format!("idmap cache load {path}: {e}"))?;
         let idx = Arc::new(idx);
-        state.map.insert(canonical.clone(), Arc::clone(&idx));
+        state.map.insert(canonical.clone(), (stamp, Arc::clone(&idx)));
         state.order.push_back(canonical);
         while state.order.len() > ENTRY_CAP {
             if let Some(evict) = state.order.pop_front() {
@@ -317,7 +367,10 @@ pub struct BuildInitData {
 #[repr(C)]
 pub struct BuildBindData {
     output_path: String,
-    rows: usize,
+    vectors: Vec<f32>,
+    dim: usize,
+    bw: usize,
+    n: usize,
 }
 
 impl VTab for TurboQuantBuildVTab {
@@ -337,28 +390,22 @@ impl VTab for TurboQuantBuildVTab {
         let output_path = param_str(bind, 3)?;
 
         let vectors_str = param_str(bind, 0)?;
+        if dim == 0 { return Err("dimension must be positive".into()); }
         let vectors = parse_nested_float_arrays(&vectors_str, dim)?;
 
+        if vectors.len() % dim != 0 { return Err("incomplete vector".into()); }
         let n = vectors.len() / dim;
         if n == 0 {
             return Err("turboquant_build: no vectors provided".into());
         }
 
-        let mut idx =
-            TurboQuantIndex::new(dim, bw).map_err(|e| format!("turboquant_build: {e}"))?;
-        idx.add(&vectors);
-        idx.write(&output_path)
-            .map_err(|e| format!("turboquant_build: write error: {e}"))?;
 
         bind.add_result_column(
             "output_path",
             LogicalTypeHandle::from(LogicalTypeId::Varchar),
         );
         bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(BuildBindData {
-            output_path,
-            rows: n,
-        })
+        Ok(BuildBindData { output_path, vectors, dim, bw, n })
     }
 
     fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
@@ -370,18 +417,29 @@ impl VTab for TurboQuantBuildVTab {
         output: &mut DataChunkHandle,
     ) -> std::result::Result<(), Box<dyn Error>> {
         let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
             output.set_len(0);
             return Ok(());
         }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
         let bind = func.get_bind_data();
+        let output_path = &bind.output_path;
+        let vectors = &bind.vectors;
+        let dim = bind.dim;
+        let bw = bind.bw;
+        let n = bind.n;
+        let mut idx =
+            TurboQuantIndex::new(dim, bw).map_err(|e| format!("turboquant_build: {e}"))?;
+        idx.add(vectors);
+        idx.write(output_path)
+            .map_err(|e| format!("turboquant_build: write error: {e}"))?;
+        idx_cache::invalidate(output_path);
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_path", DataType::Utf8, false),
             Field::new("rows", DataType::Int32, false),
         ]));
-        let path_arr = arrow::array::StringArray::from(vec![bind.output_path.as_str()]);
-        let rows_arr = Int32Array::from(vec![bind.rows as i32]);
+        let path_arr = arrow::array::StringArray::from(vec![output_path.as_str()]);
+        let rows_arr = Int32Array::from(vec![n as i32]);
         let batch = RecordBatch::try_new(schema, vec![Arc::new(path_arr), Arc::new(rows_arr)])?;
         record_batch_to_duckdb_data_chunk(&batch, output)?;
         Ok(())
@@ -516,8 +574,10 @@ pub struct BuildListInitData {
 #[repr(C)]
 pub struct BuildListBindData {
     output_path: String,
-    rows: usize,
+    floats: Vec<f32>,
     dim: usize,
+    bw: usize,
+    n: usize,
 }
 
 impl VTab for TurboQuantBuildListVTab {
@@ -563,11 +623,6 @@ impl VTab for TurboQuantBuildListVTab {
         }
 
         let n = floats.len() / dim;
-        let mut idx =
-            TurboQuantIndex::new(dim, bw).map_err(|e| format!("turboquant_build_list: {e}"))?;
-        idx.add(&floats);
-        idx.write(&output_path)
-            .map_err(|e| format!("turboquant_build_list: write error: {e}"))?;
 
         bind.add_result_column(
             "output_path",
@@ -575,11 +630,7 @@ impl VTab for TurboQuantBuildListVTab {
         );
         bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
         bind.add_result_column("dim", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(BuildListBindData {
-            output_path,
-            rows: n,
-            dim,
-        })
+        Ok(BuildListBindData { output_path, floats, dim, bw, n })
     }
 
     fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
@@ -591,20 +642,31 @@ impl VTab for TurboQuantBuildListVTab {
         output: &mut DataChunkHandle,
     ) -> std::result::Result<(), Box<dyn Error>> {
         let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
             output.set_len(0);
             return Ok(());
         }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
         let bind = func.get_bind_data();
+        let output_path = &bind.output_path;
+        let floats = &bind.floats;
+        let dim = bind.dim;
+        let bw = bind.bw;
+        let n = bind.n;
+        let mut idx =
+            TurboQuantIndex::new(dim, bw).map_err(|e| format!("turboquant_build_list: {e}"))?;
+        idx.add(floats);
+        idx.write(output_path)
+            .map_err(|e| format!("turboquant_build_list: write error: {e}"))?;
+        idx_cache::invalidate(output_path);
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_path", DataType::Utf8, false),
             Field::new("rows", DataType::Int32, false),
             Field::new("dim", DataType::Int32, false),
         ]));
-        let path_arr = arrow::array::StringArray::from(vec![bind.output_path.as_str()]);
-        let rows_arr = Int32Array::from(vec![bind.rows as i32]);
-        let dim_arr = Int32Array::from(vec![bind.dim as i32]);
+        let path_arr = arrow::array::StringArray::from(vec![output_path.as_str()]);
+        let rows_arr = Int32Array::from(vec![n as i32]);
+        let dim_arr = Int32Array::from(vec![dim as i32]);
         let batch = RecordBatch::try_new(
             schema,
             vec![Arc::new(path_arr), Arc::new(rows_arr), Arc::new(dim_arr)],
@@ -947,8 +1009,12 @@ pub struct IvfBuildInitData {
 #[repr(C)]
 pub struct IvfBuildBindData {
     output_dir: String,
-    rows: usize,
-    num_lists: usize,
+    vectors: Vec<f32>,
+    dim: usize,
+    bw: usize,
+    lists: usize,
+    n: usize,
+    keep_raw: bool,
 }
 
 impl VTab for IvfBuildVTab {
@@ -968,7 +1034,9 @@ impl VTab for IvfBuildVTab {
         let bw: usize = param_str(bind, 2)?.parse()?;
         let output_dir = param_str(bind, 4)?;
 
+        if dim == 0 { return Err("dimension must be positive".into()); }
         let vectors = parse_nested_float_arrays(&vectors_str, dim)?;
+        if vectors.len() % dim != 0 { return Err("incomplete vector".into()); }
         let n = vectors.len() / dim;
         if n == 0 {
             return Err("turboquant_build_ivf: no vectors provided".into());
@@ -987,8 +1055,36 @@ impl VTab for IvfBuildVTab {
             return Err("turboquant_build_ivf: num_lists must be >= 0 (0 = auto sqrt(n))".into());
         }
 
+        let keep_raw = pc >= 6 && matches!(param_str(bind, 5)?.to_lowercase().as_str(), "true" | "1" | "t" | "yes");
+
+        bind.add_result_column("output_dir", LogicalTypeHandle::from(LogicalTypeId::Varchar));
+        bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
+        bind.add_result_column("num_lists", LogicalTypeHandle::from(LogicalTypeId::Integer));
+        Ok(IvfBuildBindData { output_dir, vectors, dim, bw, lists, n, keep_raw })
+    }
+
+    fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
+        Ok(IvfBuildInitData { done: false.into() })
+    }
+
+    fn func(
+        func: &TableFunctionInfo<Self>, output: &mut DataChunkHandle,
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let init = func.get_init_data();
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            output.set_len(0);
+            return Ok(());
+        }
+        let bind = func.get_bind_data();
+        let output_dir = &bind.output_dir;
+        let vectors = &bind.vectors;
+        let dim = bind.dim;
+        let bw = bind.bw;
+        let lists = bind.lists;
+        let n = bind.n;
+        let keep_raw = bind.keep_raw;
         // K-means clustering
-        let (centroids, assignments) = kmeans(&vectors, dim, lists, 20);
+        let (centroids, assignments) = kmeans(vectors, dim, lists, 20);
 
         // V2 layout: count cluster sizes, compute slot offsets, then gather
         // vectors cluster-contiguously into ONE IdMapIndex (id = original
@@ -1017,7 +1113,7 @@ impl VTab for IvfBuildVTab {
             slot_to_id[slot] = vi as i32;
         }
 
-        std::fs::create_dir_all(&output_dir)?;
+        std::fs::create_dir_all(output_dir)?;
         // IdMapIndex wants u64 ids; slot_to_id is the id source, and since
         // ids here are dense row numbers we can use slot==id mapping directly
         // via ids = gathered order (id = slot_to_id[slot]).
@@ -1027,9 +1123,19 @@ impl VTab for IvfBuildVTab {
         idmap_index
             .add_with_ids(&gathered, &ids)
             .map_err(|e| format!("turboquant_build_ivf: add_with_ids: {e}"))?;
+        // A previous generation's raw vectors must never rescore new IDs.
+        let raw = std::path::Path::new(output_dir).join("vectors.f32");
+        if raw.try_exists()? {
+            if !std::path::Path::new(output_dir).join("meta2.bin").is_file() {
+                return Err("refusing to replace vectors.f32 outside an IVF index".into());
+            }
+            std::fs::remove_file(raw)?;
+        }
         idmap_index
             .write(&format!("{output_dir}/index.tv"))
             .map_err(|e| format!("turboquant_build_ivf: write index: {e}"))?;
+
+        idmap_cache::invalidate(&format!("{output_dir}/index.tv"));
 
         // Write v2 meta (also covers empty clusters: zero-width ranges)
         let meta = IvfMetaV2 {
@@ -1043,55 +1149,30 @@ impl VTab for IvfBuildVTab {
         meta.write(&format!("{output_dir}/meta2.bin"))?;
 
         // Optional 6th param keep_raw=true: store the ORIGINAL f32 vectors
-        // in slot order next to the quantized index. This enables rerank
+        // in input order next to the quantized index. This enables rerank
         // (oversampling + exact rescoring) at search time — the pattern
         // Qdrant/VectoGrid validated: quantized index proposes candidates,
         // raw vectors settle the final top-k, recall recovers to ~exact.
         // Cost: +4 bytes/dim/vector (a 1472×1536 index grows 3.0→12 MB).
-        if pc >= 6 {
-            // Boolean params arrive as "true"/"false" (not 1/0) via to_string()
-            let keep_raw_str = param_str(bind, 5)?.to_lowercase();
-            let keep_raw = matches!(keep_raw_str.as_str(), "true" | "1" | "t" | "yes");
-            if keep_raw {
-                // EXTERNAL id order (= input row order): rerank indexes the
-                // file by candidate id directly, no slot_to_id round-trip.
-                std::fs::write(
-                    format!("{output_dir}/vectors.f32"),
-                    unsafe {
-                        std::slice::from_raw_parts(vectors.as_ptr() as *const u8, vectors.len() * 4)
-                    },
-                )?;
-            }
+        if keep_raw {
+            // EXTERNAL id order (= input row order): rerank indexes the
+            // file by candidate id directly, no slot_to_id round-trip.
+            std::fs::write(
+                format!("{output_dir}/vectors.f32"),
+                unsafe {
+                    std::slice::from_raw_parts(vectors.as_ptr() as *const u8, vectors.len() * 4)
+                },
+            )?;
         }
 
-        bind.add_result_column("output_dir", LogicalTypeHandle::from(LogicalTypeId::Varchar));
-        bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        bind.add_result_column("num_lists", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(IvfBuildBindData { output_dir, rows: n, num_lists: lists })
-    }
-
-    fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
-        Ok(IvfBuildInitData { done: false.into() })
-    }
-
-    fn func(
-        func: &TableFunctionInfo<Self>, output: &mut DataChunkHandle,
-    ) -> std::result::Result<(), Box<dyn Error>> {
-        let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        let bind = func.get_bind_data();
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_dir", DataType::Utf8, false),
             Field::new("rows", DataType::Int32, false),
             Field::new("num_lists", DataType::Int32, false),
         ]));
-        let dir_arr = arrow::array::StringArray::from(vec![bind.output_dir.as_str()]);
-        let rows_arr = Int32Array::from(vec![bind.rows as i32]);
-        let lists_arr = Int32Array::from(vec![bind.num_lists as i32]);
+        let dir_arr = arrow::array::StringArray::from(vec![output_dir.as_str()]);
+        let rows_arr = Int32Array::from(vec![n as i32]);
+        let lists_arr = Int32Array::from(vec![lists as i32]);
         let batch = RecordBatch::try_new(schema, vec![
             Arc::new(dir_arr), Arc::new(rows_arr), Arc::new(lists_arr),
         ])?;
@@ -1579,9 +1660,10 @@ pub struct AddInitData {
 
 #[repr(C)]
 pub struct AddBindData {
-    output_path: String,
-    added: usize,
-    total: usize,
+    path: String,
+    vectors: Vec<f32>,
+    dim: usize,
+    to_add: usize,
 }
 
 impl VTab for TurboQuantAddVTab {
@@ -1599,23 +1681,19 @@ impl VTab for TurboQuantAddVTab {
         let vectors_str = param_str(bind, 1)?;
         let dim: usize = param_str(bind, 2)?.parse()?;
 
+        if dim == 0 { return Err("dimension must be positive".into()); }
         let vectors = parse_nested_float_arrays(&vectors_str, dim)?;
+        if vectors.len() % dim != 0 { return Err("incomplete vector".into()); }
         let to_add = vectors.len() / dim;
         if to_add == 0 {
             return Err("turboquant_add: no vectors provided".into());
         }
 
-        let mut idx = TurboQuantIndex::load(&path)
-            .map_err(|e| format!("turboquant_add: load error: {e}"))?;
-        let before = idx.len();
-        idx.add(&vectors);
-        idx.write(&path)
-            .map_err(|e| format!("turboquant_add: write error: {e}"))?;
 
         bind.add_result_column("output_path", LogicalTypeHandle::from(LogicalTypeId::Varchar));
         bind.add_result_column("added", LogicalTypeHandle::from(LogicalTypeId::Integer));
         bind.add_result_column("total", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(AddBindData { output_path: path, added: to_add, total: before + to_add })
+        Ok(AddBindData { path, vectors, dim, to_add })
     }
 
     fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
@@ -1626,19 +1704,34 @@ impl VTab for TurboQuantAddVTab {
         func: &TableFunctionInfo<Self>, output: &mut DataChunkHandle,
     ) -> std::result::Result<(), Box<dyn Error>> {
         let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
             output.set_len(0); return Ok(());
         }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
         let bind = func.get_bind_data();
+        let path = &bind.path;
+        let vectors = &bind.vectors;
+        let dim = bind.dim;
+        if vectors.len() % dim != 0 { return Err("incomplete vector".into()); }
+        let to_add = bind.to_add;
+        let mut idx = TurboQuantIndex::load(path)
+            .map_err(|e| format!("turboquant_add: load error: {e}"))?;
+        if idx.dim_opt().is_some_and(|d| d != dim) {
+            return Err("turboquant_add: dimension mismatch".into());
+        }
+        let before = idx.len();
+        idx.add(vectors);
+        idx.write(path)
+            .map_err(|e| format!("turboquant_add: write error: {e}"))?;
+        idx_cache::invalidate(path);
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_path", DataType::Utf8, false),
             Field::new("added", DataType::Int32, false),
             Field::new("total", DataType::Int32, false),
         ]));
-        let path_arr = arrow::array::StringArray::from(vec![bind.output_path.as_str()]);
-        let added_arr = Int32Array::from(vec![bind.added as i32]);
-        let total_arr = Int32Array::from(vec![bind.total as i32]);
+        let path_arr = arrow::array::StringArray::from(vec![path.as_str()]);
+        let added_arr = Int32Array::from(vec![to_add as i32]);
+        let total_arr = Int32Array::from(vec![(before + to_add) as i32]);
         let batch = RecordBatch::try_new(schema, vec![
             Arc::new(path_arr), Arc::new(added_arr), Arc::new(total_arr),
         ])?;
@@ -1667,9 +1760,8 @@ pub struct RemoveInitData {
 
 #[repr(C)]
 pub struct RemoveBindData {
-    output_path: String,
-    removed_idx: usize,
-    remaining: usize,
+    path: String,
+    target: usize,
 }
 
 impl VTab for TurboQuantRemoveVTab {
@@ -1684,22 +1776,11 @@ impl VTab for TurboQuantRemoveVTab {
         let path = param_str(bind, 0)?;
         let target: usize = param_str(bind, 1)?.parse()?;
 
-        let mut idx = TurboQuantIndex::load(&path)
-            .map_err(|e| format!("turboquant_remove: load error: {e}"))?;
-        let before = idx.len();
-        if target >= before {
-            return Err(format!(
-                "turboquant_remove: idx {target} out of range (0..{before})"
-            ).into());
-        }
-        idx.swap_remove(target);
-        idx.write(&path)
-            .map_err(|e| format!("turboquant_remove: write error: {e}"))?;
 
         bind.add_result_column("output_path", LogicalTypeHandle::from(LogicalTypeId::Varchar));
         bind.add_result_column("removed_idx", LogicalTypeHandle::from(LogicalTypeId::Integer));
         bind.add_result_column("remaining", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(RemoveBindData { output_path: path, removed_idx: target, remaining: before - 1 })
+        Ok(RemoveBindData { path, target })
     }
 
     fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
@@ -1710,19 +1791,33 @@ impl VTab for TurboQuantRemoveVTab {
         func: &TableFunctionInfo<Self>, output: &mut DataChunkHandle,
     ) -> std::result::Result<(), Box<dyn Error>> {
         let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
             output.set_len(0); return Ok(());
         }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
         let bind = func.get_bind_data();
+        let path = &bind.path;
+        let target = bind.target;
+        let mut idx = TurboQuantIndex::load(path)
+            .map_err(|e| format!("turboquant_remove: load error: {e}"))?;
+        let before = idx.len();
+        if target >= before {
+            return Err(format!(
+                "turboquant_remove: idx {target} out of range (0..{before})"
+            ).into());
+        }
+        idx.swap_remove(target);
+        idx.write(path)
+            .map_err(|e| format!("turboquant_remove: write error: {e}"))?;
+        idx_cache::invalidate(path);
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_path", DataType::Utf8, false),
             Field::new("removed_idx", DataType::Int32, false),
             Field::new("remaining", DataType::Int32, false),
         ]));
-        let path_arr = arrow::array::StringArray::from(vec![bind.output_path.as_str()]);
-        let ridx_arr = Int32Array::from(vec![bind.removed_idx as i32]);
-        let rem_arr = Int32Array::from(vec![bind.remaining as i32]);
+        let path_arr = arrow::array::StringArray::from(vec![path.as_str()]);
+        let ridx_arr = Int32Array::from(vec![target as i32]);
+        let rem_arr = Int32Array::from(vec![(before - 1) as i32]);
         let batch = RecordBatch::try_new(schema, vec![
             Arc::new(path_arr), Arc::new(ridx_arr), Arc::new(rem_arr),
         ])?;
@@ -1753,7 +1848,10 @@ pub struct BuildConcatInitData {
 #[repr(C)]
 pub struct BuildConcatBindData {
     output_path: String,
-    rows: usize,
+    all: Vec<f32>,
+    dim: usize,
+    bw: usize,
+    n: usize,
 }
 
 impl VTab for TurboQuantBuildConcatVTab {
@@ -1775,7 +1873,7 @@ impl VTab for TurboQuantBuildConcatVTab {
 
         // Parse flat comma-separated floats (NOT nested arrays)
         let all = parse_float_array(&format!("[{}]", values_str))?;
-        if all.len() % dim != 0 {
+        if dim == 0 || all.len() % dim != 0 {
             return Err(format!(
                 "turboquant_build_concat: {} floats not divisible by dim {}", all.len(), dim
             ).into());
@@ -1785,15 +1883,10 @@ impl VTab for TurboQuantBuildConcatVTab {
             return Err("turboquant_build_concat: no vectors".into());
         }
 
-        let mut idx = TurboQuantIndex::new(dim, bw)
-            .map_err(|e| format!("turboquant_build_concat: {e}"))?;
-        idx.add(&all);
-        idx.write(&output_path)
-            .map_err(|e| format!("turboquant_build_concat: write error: {e}"))?;
 
         bind.add_result_column("output_path", LogicalTypeHandle::from(LogicalTypeId::Varchar));
         bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(BuildConcatBindData { output_path, rows: n })
+        Ok(BuildConcatBindData { output_path, all, dim, bw, n })
     }
 
     fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
@@ -1804,17 +1897,28 @@ impl VTab for TurboQuantBuildConcatVTab {
         func: &TableFunctionInfo<Self>, output: &mut DataChunkHandle,
     ) -> std::result::Result<(), Box<dyn Error>> {
         let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
             output.set_len(0); return Ok(());
         }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
         let bind = func.get_bind_data();
+        let output_path = &bind.output_path;
+        let all = &bind.all;
+        let dim = bind.dim;
+        let bw = bind.bw;
+        let n = bind.n;
+        let mut idx = TurboQuantIndex::new(dim, bw)
+            .map_err(|e| format!("turboquant_build_concat: {e}"))?;
+        idx.add(all);
+        idx.write(output_path)
+            .map_err(|e| format!("turboquant_build_concat: write error: {e}"))?;
+        idx_cache::invalidate(output_path);
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_path", DataType::Utf8, false),
             Field::new("rows", DataType::Int32, false),
         ]));
-        let path_arr = arrow::array::StringArray::from(vec![bind.output_path.as_str()]);
-        let rows_arr = Int32Array::from(vec![bind.rows as i32]);
+        let path_arr = arrow::array::StringArray::from(vec![output_path.as_str()]);
+        let rows_arr = Int32Array::from(vec![n as i32]);
         let batch = RecordBatch::try_new(schema, vec![Arc::new(path_arr), Arc::new(rows_arr)])?;
         record_batch_to_duckdb_data_chunk(&batch, output)?;
         Ok(())
@@ -2163,8 +2267,11 @@ pub struct EnsembleBuildInitData {
 #[repr(C)]
 pub struct EnsembleBuildBindData {
     output_dir: String,
-    rows: usize,
+    vectors: Vec<f32>,
+    dim: usize,
+    bw: usize,
     members: usize,
+    n: usize,
 }
 
 impl VTab for EnsembleBuildVTab {
@@ -2185,13 +2292,42 @@ impl VTab for EnsembleBuildVTab {
             return Err("turboquant_build_ensemble: members must be 1..=8".into());
         }
 
+        if dim == 0 { return Err("dimension must be positive".into()); }
         let vectors = parse_nested_float_arrays(&vectors_str, dim)?;
+        if vectors.len() % dim != 0 { return Err("incomplete vector".into()); }
         let n = vectors.len() / dim;
         if n == 0 {
             return Err("turboquant_build_ensemble: no vectors provided".into());
         }
 
-        std::fs::create_dir_all(&output_dir)?;
+
+        bind.add_result_column("output_dir", LogicalTypeHandle::from(LogicalTypeId::Varchar));
+        bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
+        bind.add_result_column("members", LogicalTypeHandle::from(LogicalTypeId::Integer));
+        Ok(EnsembleBuildBindData { output_dir, vectors, dim, bw, members, n })
+    }
+
+    fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
+        Ok(EnsembleBuildInitData { done: false.into() })
+    }
+
+    fn func(
+        func: &TableFunctionInfo<Self>,
+        output: &mut DataChunkHandle,
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let init = func.get_init_data();
+        if init.done.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            output.set_len(0);
+            return Ok(());
+        }
+        let bind = func.get_bind_data();
+        let output_dir = &bind.output_dir;
+        let vectors = &bind.vectors;
+        let dim = bind.dim;
+        let bw = bind.bw;
+        let members = bind.members;
+        let n = bind.n;
+        std::fs::create_dir_all(output_dir)?;
 
         // Per member: permute dims, build, write, record permutation.
         // Permutations live in meta so search reproduces them exactly.
@@ -2226,36 +2362,15 @@ impl VTab for EnsembleBuildVTab {
             }
         }
 
-        bind.add_result_column("output_dir", LogicalTypeHandle::from(LogicalTypeId::Varchar));
-        bind.add_result_column("rows", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        bind.add_result_column("members", LogicalTypeHandle::from(LogicalTypeId::Integer));
-        Ok(EnsembleBuildBindData { output_dir, rows: n, members })
-    }
-
-    fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
-        Ok(EnsembleBuildInitData { done: false.into() })
-    }
-
-    fn func(
-        func: &TableFunctionInfo<Self>,
-        output: &mut DataChunkHandle,
-    ) -> std::result::Result<(), Box<dyn Error>> {
-        let init = func.get_init_data();
-        if init.done.load(std::sync::atomic::Ordering::Relaxed) {
-            output.set_len(0);
-            return Ok(());
-        }
-        init.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        let bind = func.get_bind_data();
         let schema = Arc::new(Schema::new(vec![
             Field::new("output_dir", DataType::Utf8, false),
             Field::new("rows", DataType::Int32, false),
             Field::new("members", DataType::Int32, false),
         ]));
         let batch = RecordBatch::try_new(schema, vec![
-            Arc::new(arrow::array::StringArray::from(vec![bind.output_dir.as_str()])),
-            Arc::new(Int32Array::from(vec![bind.rows as i32])),
-            Arc::new(Int32Array::from(vec![bind.members as i32])),
+            Arc::new(arrow::array::StringArray::from(vec![output_dir.as_str()])),
+            Arc::new(Int32Array::from(vec![n as i32])),
+            Arc::new(Int32Array::from(vec![members as i32])),
         ])?;
         record_batch_to_duckdb_data_chunk(&batch, output)?;
         Ok(())
